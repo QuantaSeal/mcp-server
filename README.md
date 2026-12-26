@@ -12,7 +12,7 @@ It is multi-tenant software: one deployment serves many customers, each isolated
 
 | Capability | What you get |
 |---|---|
-| **Vault** | Seal and unseal credentials (API keys, OAuth tokens, certificates, DSNs, SSH keys). Optional split-key custody where the customer holds one share. TTLs and rotation. |
+| **Vault** | Seal and unseal credentials (API keys, OAuth tokens, certificates, DSNs, SSH keys). New accounts start with a private vault: secrets are encrypted on the customer's device with a key QuantaSeal never receives (`QUANTASEAL_VAULT_KEY` for the SDKs, CLI and local MCP server). Optional split-key custody where the customer holds one share. TTLs and rotation. |
 | **Encryption API** | Encrypt, decrypt, sign and verify arbitrary data, fields and files. Every ciphertext is signed (encrypt-then-sign). |
 | **Proxy** | Bidirectional encrypted proxy with adapters for enterprise systems (Salesforce, HubSpot, Dynamics 365, SAP, Oracle, NetSuite, AWS, Azure, GCP, Kafka, PostgreSQL, Snowflake, Okta, Slack, ...) through one adapter contract. Ten direct connectors (S3, SQS, SNS, Kafka, RabbitMQ, MQTT, gRPC, PostgreSQL, MySQL, MongoDB) are tested end to end; the other adapters are built, and no customer has used any of them yet. Operations are default-deny per integration. |
 | **Tokenization** | Replace PII with opaque, format-preserving tokens. |
@@ -71,10 +71,12 @@ Two profiles exist and nothing else is accepted. A tenant's profile is chosen at
   process memory.
 * **Data residency.** Hosted in ap-southeast-2 (Sydney) across multiple availability zones; the assistant's model calls honour a tenant's
   residency requirement. Other regions are not offered yet.
-* **Row-Level Security is not the isolation mechanism.** A migration defines Postgres RLS policies, but the application's database role
-  bypasses them and the tenant session variable is never set, so they do nothing today. Isolation rests on the `tenant_id` filter in every
-  query and on the mandatory tenant binding in every KMS call. Enabling RLS needs a non-owner application role and a per-request tenant
-  setting; until then it is not claimed.
+* **Row-Level Security is the second layer, once the application uses its restricted role.** Every table with a `tenant_id` has one
+  policy: a transaction reads and writes rows of the tenant set by authentication (`app/db/tenant_scope.py`), or nothing. Work that
+  spans tenants (sign-in, the billing webhook, staff tools, scheduled jobs) opens the platform scope by name. The policies bind the role
+  `quantaseal_app`; a deployment that still connects as the table owner bypasses them and rests on the `tenant_id` filter in every query
+  and the tenant binding in every KMS call. Alembic keeps using the owner through `DATABASE_MIGRATION_URL`. The `tenants` table itself
+  has no policy, because an API key is looked up there before the tenant is known.
 * **Not offered:** confidential computing (an enclave decrypt path), and certification (SOC 2 report, FIPS 140-3 validation, penetration
   test report). The compliance engine gives evidence, not attestation.
 
@@ -96,7 +98,8 @@ sdk/
 terraform-provider-quantaseal/   Terraform provider (Go)
 infrastructure/
   docker-compose.yml     Local development stack
-  docker-compose.ec2.yml Single-host deployment
+  sites/                 nginx image and build definition for the sites on ECS
+  docker-compose.ec2.yml Previous single-host deployment (kept as the way back)
   terraform/             AWS: VPC, KMS, RDS, ElastiCache, ECS Fargate, ALB, WAF, CloudFront, queues, buckets
   helm/                  Kubernetes charts for private deployments
   nginx/                 Reverse proxy for the single-host deployment
@@ -175,7 +178,7 @@ All settings are in `backend/app/config.py` (pydantic-settings, environment vari
 
 ## Deployment
 
-**AWS (ECS Fargate)**: `infrastructure/terraform`. One configuration builds one environment (`environments/staging.tfvars`,
+**AWS (ECS Fargate)**: `infrastructure/terraform`. One configuration builds one environment (production is
 `environments/production.tfvars`); each environment has its own KMS key alias, wrap-key secret, task role, hostnames and certificate, and the
 two can share an AWS account. Required inputs are not committed: the database password and Stripe keys come from `TF_VAR_*`, and
 `alb_ingress_cidrs` (who may reach the load balancer) is a required variable with no default, so an environment is never opened to the
@@ -185,7 +188,7 @@ Secrets that must never be regenerated once data exists are created outside Terr
 `quantaseal/<env>/kms-pqc-wrap-key` (`infrastructure/scripts/pqc-wrap-key-custody.sh`), `quantaseal/<env>/hmac-secret`,
 `quantaseal/<env>/db-encryption-key` (`infrastructure/scripts/provision-app-secrets.sh`).
 
-**Single host** (the sites, console, portal and MCP server; the API runs on ECS): `infrastructure/docker-compose.ec2.yml` behind `infrastructure/nginx/nginx.conf`; `infrastructure/ec2-deploy.sh` deploys it.
+**Sites** (website, console, portal and MCP server): ECS Fargate, `infrastructure/terraform/sites_fargate.tf`. `infrastructure/scripts/sites-release.sh <services>` builds the images in AWS CodeBuild and rolls them out; `.github/workflows/deploy-sites.yml` runs it on a push to master. The previous single host (`infrastructure/docker-compose.ec2.yml`, `infrastructure/ec2-deploy.sh`) is kept as the way back.
 
 **Private cloud**: the Helm chart in `infrastructure/helm/quantaseal`, driven by `scripts/deploy-private.sh`.
 

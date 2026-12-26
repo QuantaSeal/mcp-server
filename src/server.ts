@@ -11,6 +11,22 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import * as http from "node:http";
+import {
+  PrivateVault,
+  PrivateVaultError,
+  VaultKey,
+  type ListedEntry,
+  type PrivatePayload,
+  type SealedManifest,
+} from "./private-vault.js";
+import {
+  PRIVATE_DATA_FORMAT,
+  decodeBase64,
+  digestToSign,
+  encodeBase64,
+  openData,
+  sealData,
+} from "./private-data.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -181,6 +197,12 @@ function summariseErrorDetails(details: unknown): string {
   return parts.join("; ").slice(0, 300);
 }
 
+class ApiError extends McpError {
+  constructor(code: number, message: string, readonly status: number) {
+    super(code, message);
+  }
+}
+
 async function call<T = unknown>(
   method: string,
   path: string,
@@ -239,7 +261,7 @@ async function call<T = unknown>(
         ? ErrorCode.InvalidRequest
         : ErrorCode.InternalError;
     const extra = summariseErrorDetails(json.error?.details);
-    throw new McpError(mcpCode, `[${code}] ${msg}${extra ? ` (${extra})` : ""}`);
+    throw new ApiError(mcpCode, `[${code}] ${msg}${extra ? ` (${extra})` : ""}`, response.status);
   }
 
   if (json.data !== undefined) return json.data as T;
@@ -389,7 +411,9 @@ const TOOLS = [
     description:
       "Encrypt text using ML-KEM-768 + AES-256-GCM (FIPS 203). Returns a " +
       "HybridCryptoEnvelope with ciphertext and ML-DSA-65 signature. The " +
-      "full envelope is needed to recover the data later.",
+      "full envelope is needed to recover the data later. When this server runs on " +
+      "your computer with a vault key, it encrypts there with AES-256-GCM instead " +
+      "and the text is not sent.",
     inputSchema: {
       type: "object",
       properties: {
@@ -411,7 +435,8 @@ const TOOLS = [
     name: "decrypt",
     description:
       "Decrypt a HybridCryptoEnvelope produced by encryption. Verifies both " +
-      "ML-DSA-65 PQC signature and HMAC-SHA-512 before decrypting.",
+      "ML-DSA-65 PQC signature and HMAC-SHA-512 before decrypting. Data that was " +
+      "encrypted with a vault key is opened on the computer that has the key.",
     inputSchema: {
       type: "object",
       properties: {
@@ -429,7 +454,8 @@ const TOOLS = [
     name: "sign",
     description:
       "Sign text with ML-DSA-65 (FIPS 204) + HMAC-SHA-512. Returns the PQC " +
-      "signature, HMAC signature, and public key for verification.",
+      "signature, HMAC signature, and public key for verification. With a vault " +
+      "key, a salted digest is signed and the text is not sent: keep the returned salt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -465,6 +491,10 @@ const TOOLS = [
         public_key: {
           type: "string",
           description: "Base64-encoded public key returned with the signature",
+        },
+        salt: {
+          type: "string",
+          description: "Salt returned with the signature, if there was one",
         },
       },
       required: ["data", "signature", "hmac_signature", "public_key"],
@@ -845,32 +875,109 @@ async function handleHealth(_: ToolInput): Promise<string> {
   return fmt(data);
 }
 
-async function handleVaultSeal(input: ToolInput): Promise<string> {
-  const body: Record<string, unknown> = {
-    name: input.name,
-    credential_type: input.credential_type,
-    plaintext: input.plaintext,
-  };
-  if (input.ttl_days != null) body.ttl_days = input.ttl_days;
-  if (input.metadata != null) body.metadata = input.metadata;
+const PRIVATE_VAULT_HELP =
+  "This account has a private vault: secrets are encrypted and opened only where its vault key is. " +
+  "Run the npm package @quantaseal/mcp-server on your own computer with QUANTASEAL_VAULT_KEY set.";
 
-  const entryId = await call<string>("POST", "/api/v2/vault/seal", body);
-  return fmt({ entry_id: entryId, status: "sealed" });
+let opened: { text: string; vault: Promise<PrivateVault> } | undefined;
+
+async function localVault(): Promise<PrivateVault | undefined> {
+  const text = process.env.QUANTASEAL_VAULT_KEY;
+  if (requestContext.getStore() || !text) return undefined;
+  if (opened?.text !== text) {
+    const store = {
+      read: async () =>
+        (await call<SealedManifest | null>("GET", "/api/v2/vault/private/manifest")) ?? null,
+      write: async (body: object) => {
+        try {
+          await call("PUT", "/api/v2/vault/private/manifest", { ...body });
+          return "saved" as const;
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) return "conflict" as const;
+          throw err;
+        }
+      },
+    };
+    opened = { text, vault: VaultKey.fromText(text).then((key) => new PrivateVault(key, store)) };
+  }
+  return opened.vault;
+}
+
+async function handleVaultSeal(input: ToolInput): Promise<string> {
+  const vault = await localVault();
+  const type = String(input.credential_type);
+  const secret = input.plaintext as Record<string, unknown>;
+  const metadata = (input.metadata ?? {}) as Record<string, unknown>;
+  const ttl = input.ttl_days != null ? { ttl_days: input.ttl_days } : {};
+  if (vault) {
+    const write = await vault.seal({ name: String(input.name), type, metadata }, secret);
+    const body = { ...write, ...ttl };
+    const { entry_id } = await call<{ entry_id: string }>("POST", "/api/v2/vault/seal", body);
+    await vault.record(write.private_payload);
+    return fmt({ entry_id, status: "sealed", private: true });
+  }
+  const { mode } = await call<{ mode: string }>("GET", "/api/v2/vault/private");
+  if (mode === "private") throw new McpError(ErrorCode.InvalidRequest, PRIVATE_VAULT_HELP);
+  const body: Record<string, unknown> = {
+    name: String(input.name),
+    credential_type: type,
+    plaintext: secret,
+    ...ttl,
+  };
+  if (input.metadata != null) body.metadata = metadata;
+  const { entry_id } = await call<{ entry_id: string }>("POST", "/api/v2/vault/seal", body);
+  return fmt({ entry_id, status: "sealed", private: false });
 }
 
 async function handleVaultUnseal(input: ToolInput): Promise<string> {
-  const data = await call<Record<string, unknown>>(
-    "POST",
-    `/api/v2/vault/unseal/${input.entry_id as string}`,
-  );
-  return fmt(data);
+  const entryId = String(input.entry_id);
+  const vault = await localVault();
+  const manifest = vault ? await vault.manifest() : null;
+  const { private_payload, ...data } = await call<
+    Record<string, unknown> & { private_payload?: PrivatePayload | null }
+  >("POST", `/api/v2/vault/unseal/${entryId}`);
+  if (!private_payload) return fmt(data);
+  if (!vault) throw new McpError(ErrorCode.InvalidRequest, PRIVATE_VAULT_HELP);
+  const { label, secret } = await vault.open(entryId, private_payload, manifest);
+  return fmt({
+    ...data,
+    name: label.name,
+    credential_type: label.type,
+    metadata: label.metadata,
+    plaintext: secret,
+  });
+}
+
+type VaultRow = ListedEntry & Record<string, unknown>;
+
+function vaultRows(params: Record<string, string> = {}): Promise<VaultRow[]> {
+  return call<VaultRow[]>("GET", "/api/v2/vault/entries", undefined, params);
 }
 
 async function handleVaultList(input: ToolInput): Promise<string> {
-  const params: Record<string, string> = {};
-  if (input.include_inactive === true) params.include_inactive = "true";
-  const data = await call<unknown[]>("GET", "/api/v2/vault/entries", undefined, params);
-  return fmt(data);
+  const vault = await localVault();
+  const manifest = vault ? await vault.manifest() : null;
+  const rows = await vaultRows(input.include_inactive === true ? { include_inactive: "true" } : {});
+  const entries = await Promise.all(
+    rows.map(async ({ private_label, ...row }) => {
+      if (!vault || !row.is_private) return row;
+      const { label, problem } = await vault.label({ ...row, private_label }, manifest);
+      return {
+        ...row,
+        ...(label && { name: label.name, credential_type: label.type, metadata: label.metadata }),
+        ...(problem && { problem }),
+      };
+    }),
+  );
+  const missing = vault ? await vault.missing(rows, manifest) : [];
+  if (!missing.length) return fmt(entries);
+  return fmt({
+    entries,
+    missing_entry_ids: missing,
+    warning:
+      "These ids are on your sealed list but were not returned: they were deleted without the " +
+      "vault key, left out by the server, or this API key is limited to other entries.",
+  });
 }
 
 async function handleVaultRotate(input: ToolInput): Promise<string> {
@@ -882,11 +989,20 @@ async function handleVaultRotate(input: ToolInput): Promise<string> {
 }
 
 async function handleVaultDelete(input: ToolInput): Promise<string> {
+  const vault = await localVault();
+  const entry = vault && (await vaultRows()).find((row) => row.id === input.entry_id);
   await call<void>("DELETE", `/api/v2/vault/entries/${input.entry_id as string}`);
+  if (vault && entry?.private_label) await vault.record(entry.private_label, true);
   return fmt({ status: "deleted", entry_id: input.entry_id });
 }
 
 async function handleEncrypt(input: ToolInput): Promise<string> {
+  const key = (await localVault())?.key;
+  if (key) {
+    const data = encodeBase64(await sealData(key, Buffer.from(String(input.plaintext))));
+    const envelope = { format: PRIVATE_DATA_FORMAT, key_id: key.keyId, data };
+    return fmt({ envelope, encrypted_locally: true });
+  }
   const body: Record<string, unknown> = {
     plaintext: toBase64(input.plaintext as string),
     algorithm: (input.algorithm as string | undefined) ?? "ML-KEM-768",
@@ -900,6 +1016,17 @@ async function handleEncrypt(input: ToolInput): Promise<string> {
 }
 
 async function handleDecrypt(input: ToolInput): Promise<string> {
+  const envelope = input.envelope as Record<string, unknown>;
+  if (envelope?.format === PRIVATE_DATA_FORMAT) {
+    const key = (await localVault())?.key;
+    if (!key) throw new McpError(ErrorCode.InvalidRequest, PRIVATE_VAULT_HELP);
+    const plaintext = encodeBase64((await openData(key, decodeBase64(envelope.data))).data);
+    return fmt({
+      plaintext,
+      plaintext_decoded: tryDecodeBase64(plaintext),
+      decrypted_locally: true,
+    });
+  }
   const body: Record<string, unknown> = {
     envelope: input.envelope,
     verify_signature: true,
@@ -916,8 +1043,10 @@ async function handleDecrypt(input: ToolInput): Promise<string> {
 }
 
 async function handleSign(input: ToolInput): Promise<string> {
+  const salt = (await localVault()) && globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const text = Buffer.from(String(input.data));
   const body: Record<string, unknown> = {
-    data: toBase64(input.data as string),
+    data: encodeBase64(salt ? await digestToSign(text, salt) : text),
     algorithm: "ML-DSA-65",
   };
   const data = await call<Record<string, unknown>>(
@@ -925,12 +1054,13 @@ async function handleSign(input: ToolInput): Promise<string> {
     "/api/v2/encryption/sign",
     body,
   );
-  return fmt(data);
+  return fmt(salt ? { ...data, salt: encodeBase64(salt) } : data);
 }
 
 async function handleVerify(input: ToolInput): Promise<string> {
+  const text = Buffer.from(String(input.data));
   const body: Record<string, unknown> = {
-    data: toBase64(input.data as string),
+    data: encodeBase64(input.salt ? await digestToSign(text, decodeBase64(input.salt)) : text),
     signature: input.signature,
     hmac_signature: input.hmac_signature,
     public_key: input.public_key,
@@ -1127,7 +1257,7 @@ function validateToolArguments(name: string, args: unknown): string | null {
 }
 
 function describeToolFailure(name: string, err: unknown): string {
-  if (err instanceof McpError) {
+  if (err instanceof McpError || err instanceof PrivateVaultError) {
     const clean = err.message.replace(/^MCP error -?\d+:\s*/, "");
     const m = /^\[([A-Za-z0-9_]+)\]\s*([\s\S]*)$/.exec(clean);
     if (m) {
